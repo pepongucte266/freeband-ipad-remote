@@ -1,20 +1,21 @@
 import CoreBluetooth
 import Foundation
 
-/// Dedicated BLE Central client that talks ONLY to the Windows BleHid.Cli custom GATT service
-/// (7B100001-...) so iPhone -> Laptop commands bypass Wi-Fi / IP / routers completely.
-/// Kept completely separate from BandLink's CBCentralManager so Band 10 BLE V2 is untouched.
-final class BridgeBleClient: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+/// BLE Peripheral hosted on iPhone ONLY for custom remote service 7B100001-... (no 0x1812!).
+/// Windows connects TO the iPhone as a Central and subscribes to Notify, so the iPhone NEVER
+/// sees Windows' 0x1812 HID service -> ZERO pairing popup, ZERO hidden iPhone keyboard, ZERO Wi-Fi!
+final class BridgeBleClient: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     static let serviceUUID = CBUUID(string: "7B100001-8F3A-4C9E-A510-BADC0FFEE001")
     static let commandCharUUID = CBUUID(string: "7B100002-8F3A-4C9E-A510-BADC0FFEE002")
 
     @Published private(set) var status: String = "Off"
     @Published private(set) var isReady: Bool = false
 
-    private var central: CBCentralManager?
-    private var peripheral: CBPeripheral?
-    private var commandChar: CBCharacteristic?
+    private var manager: CBPeripheralManager?
+    private var commandChar: CBMutableCharacteristic?
+    private var serviceAdded = false
     private var wanted = false
+    private var subscriberCount = 0
     private var pendingPayload: (data: Data, action: String)?
     private var logHandler: (@MainActor (String) -> Void)?
 
@@ -22,12 +23,12 @@ final class BridgeBleClient: NSObject, ObservableObject, CBCentralManagerDelegat
         logHandler = note
         wanted = active
         if active {
-            if central == nil {
-                central = CBCentralManager(delegate: self, queue: .main)
+            if manager == nil {
+                manager = CBPeripheralManager(delegate: self, queue: .main)
                 status = "Starting…"
-                emit("remote-ble: starting central")
+                emit("remote-ble: starting peripheral")
             } else {
-                startScanOrConnect()
+                ensureServiceAndAdvertising()
             }
         } else {
             stop()
@@ -35,12 +36,8 @@ final class BridgeBleClient: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     private func stop() {
-        central?.stopScan()
-        if let p = peripheral {
-            central?.cancelPeripheralConnection(p)
-        }
-        peripheral = nil
-        commandChar = nil
+        manager?.stopAdvertising()
+        subscriberCount = 0
         pendingPayload = nil
         isReady = false
         status = "Off"
@@ -51,56 +48,72 @@ final class BridgeBleClient: NSObject, ObservableObject, CBCentralManagerDelegat
         Task { @MainActor in handler(text) }
     }
 
-    private func startScanOrConnect() {
-        guard wanted, let central else { return }
-        guard central.state == .poweredOn else {
-            status = "Bluetooth off"
+    private func ensureServiceAndAdvertising() {
+        guard wanted, let manager else { return }
+        guard manager.state == .poweredOn else {
+            status = manager.state == .poweredOff ? "Bluetooth off" : "Waiting BT…"
             return
         }
-        if isReady { return }
-        if let p = peripheral, p.state == .connected {
-            p.discoverServices([Self.serviceUUID])
+
+        if !serviceAdded {
+            let ch = CBMutableCharacteristic(
+                type: Self.commandCharUUID,
+                properties: [.notify],
+                value: nil,
+                permissions: []
+            )
+            let svc = CBMutableService(type: Self.serviceUUID, primary: true)
+            svc.characteristics = [ch]
+            commandChar = ch
+            serviceAdded = true
+            manager.add(svc)
+            status = "Adding service…"
             return
         }
-        if let p = peripheral, p.state == .connecting {
-            status = "Connecting…"
-            return
+
+        if !manager.isAdvertising {
+            manager.startAdvertising([
+                CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID],
+                CBAdvertisementDataLocalNameKey: "FreebandRemote"
+            ])
+            status = subscriberCount > 0 ? "Connected (Laptop)" : "Advertising…"
         }
-        status = "Scanning…"
-        central.scanForPeripherals(withServices: [Self.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-        emit("remote-ble: scanning for laptop bridge")
     }
 
-    /// Returns true if sent immediately or queued for imminent delivery over BLE.
+    /// Returns true if sent immediately or queued for imminent delivery via BLE Notify.
     func send(action: String, token: String, note: @escaping @MainActor (String) -> Void) -> Bool {
         logHandler = note
         let text = token.isEmpty ? action : "\(token):\(action)"
         guard let data = text.data(using: .utf8) else { return false }
 
-        if isReady, let p = peripheral, let ch = commandChar {
-            let writeType: CBCharacteristicWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
-            p.writeValue(data, for: ch, type: writeType)
-            emit("remote-ble: -> \(action)")
+        if isReady, let manager, let ch = commandChar {
+            let sent = manager.updateValue(data, for: ch, onSubscribedCentrals: nil)
+            if sent {
+                emit("remote-ble: notify -> \(action)")
+            } else {
+                pendingPayload = (data, action)
+                emit("remote-ble: queued \(action) (tx busy)")
+            }
             return true
         }
 
         if wanted {
             pendingPayload = (data, action)
-            startScanOrConnect()
-            emit("remote-ble: queued \(action) (status: \(status))")
+            ensureServiceAndAdvertising()
+            emit("remote-ble: waiting for laptop (\(status))")
         }
         return false
     }
 
-    // MARK: - CBCentralManagerDelegate
+    // MARK: - CBPeripheralManagerDelegate
 
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        switch central.state {
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        switch peripheral.state {
         case .poweredOn:
-            startScanOrConnect()
+            ensureServiceAndAdvertising()
         case .poweredOff:
             isReady = false
-            commandChar = nil
+            subscriberCount = 0
             status = "Bluetooth off"
         case .unauthorized:
             status = "Unauthorized"
@@ -109,88 +122,53 @@ final class BridgeBleClient: NSObject, ObservableObject, CBCentralManagerDelegat
         }
     }
 
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard wanted else { return }
-        central.stopScan()
-        self.peripheral = peripheral
-        peripheral.delegate = self
-        status = "Connecting…"
-        emit("remote-ble: found \(peripheral.name ?? "laptop") (RSSI \(RSSI))")
-        central.connect(peripheral, options: nil)
-    }
-
-    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        status = "Discovering…"
-        emit("remote-ble: connected to \(peripheral.name ?? "laptop")")
-        peripheral.discoverServices([Self.serviceUUID])
-    }
-
-    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        isReady = false
-        commandChar = nil
-        self.peripheral = nil
-        status = "Retry…"
-        emit("remote-ble: connect failed: \(error?.localizedDescription ?? "unknown")")
-        guard wanted else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.startScanOrConnect()
-        }
-    }
-
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        isReady = false
-        commandChar = nil
-        self.peripheral = nil
-        status = wanted ? "Reconnecting…" : "Off"
-        emit("remote-ble: disconnected (\(error?.localizedDescription ?? "clean"))")
-        guard wanted else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.startScanOrConnect()
-        }
-    }
-
-    // MARK: - CBPeripheralDelegate
-
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+    func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
         if let error {
-            emit("remote-ble: discoverServices error: \(error.localizedDescription)")
+            serviceAdded = false
+            status = "Service error"
+            emit("remote-ble: add service failed: \(error.localizedDescription)")
             return
         }
-        guard let svc = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
-            emit("remote-ble: service not found on laptop")
-            return
-        }
-        peripheral.discoverCharacteristics([Self.commandCharUUID], for: svc)
+        emit("remote-ble: service ready, advertising...")
+        ensureServiceAndAdvertising()
     }
 
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
         if let error {
-            emit("remote-ble: discoverChars error: \(error.localizedDescription)")
+            emit("remote-ble: adv error: \(error.localizedDescription)")
             return
         }
-        guard let ch = service.characteristics?.first(where: { $0.uuid == Self.commandCharUUID }) else {
-            emit("remote-ble: command char not found")
-            return
-        }
-        commandChar = ch
+        status = subscriberCount > 0 ? "Connected (Laptop)" : "Waiting for laptop…"
+        emit("remote-ble: advertising started")
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        subscriberCount += 1
         isReady = true
-        status = "Connected (\(peripheral.name ?? "Laptop"))"
-        emit("remote-ble: ready")
+        status = "Connected (Laptop)"
+        emit("remote-ble: laptop subscribed!")
 
-        if let pending = pendingPayload {
+        if let pending = pendingPayload, let ch = commandChar {
             pendingPayload = nil
-            let writeType: CBCharacteristicWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
-            peripheral.writeValue(pending.data, for: ch, type: writeType)
-            emit("remote-ble: flushed \(pending.action)")
+            let sent = peripheral.updateValue(pending.data, for: ch, onSubscribedCentrals: nil)
+            emit("remote-ble: flushed \(pending.action) (sent=\(sent))")
         }
     }
 
-    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        if let error {
-            emit("remote-ble: write failed: \(error.localizedDescription)")
-        } else {
-            emit("remote-ble: ACK ok")
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        subscriberCount = max(0, subscriberCount - 1)
+        isReady = subscriberCount > 0
+        status = isReady ? "Connected (Laptop)" : (wanted ? "Waiting for laptop…" : "Off")
+        emit("remote-ble: laptop unsubscribed")
+        if wanted && !isReady {
+            ensureServiceAndAdvertising()
         }
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        guard let pending = pendingPayload, let ch = commandChar else { return }
+        pendingPayload = nil
+        let sent = peripheral.updateValue(pending.data, for: ch, onSubscribedCentrals: nil)
+        emit("remote-ble: retry flush \(pending.action) (sent=\(sent))")
     }
 }

@@ -44,7 +44,7 @@ targets:
         UIRequiredDeviceCapabilities: [bluetooth-le]
         # Stay connected (docs/STAY-CONNECTED.md): Bluetooth events in the background, and ringing for Find Phone.
         # fetch: background refresh runs a sync (AppModel.registerBackgroundRefresh).
-        UIBackgroundModes: [bluetooth-central, audio, fetch]
+        UIBackgroundModes: [bluetooth-central, bluetooth-peripheral, audio, fetch]
         BGTaskSchedulerPermittedIdentifiers: [dev.cobanov.freeband.sync]
     settings:
       base:

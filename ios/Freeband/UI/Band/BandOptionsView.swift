@@ -19,6 +19,8 @@ struct BandOptionsView: View {
     @AppStorage(AppModel.shareLocationKey) private var shareLocation = false
     @AppStorage(AppModel.sleepToBandKey) private var sleepToBand = false
     @AppStorage(RemoteControl.enabledKey) private var remoteEnabled = false
+    @AppStorage(RemoteControl.useMusicKey) private var remoteUseMusic = true
+    @AppStorage(RemoteControl.useFindPhoneKey) private var remoteUseFindPhone = false
     @AppStorage(RemoteControl.hostKey) private var remoteHost = ""
     @AppStorage(RemoteControl.portKey) private var remotePort = 8080
     @AppStorage(RemoteControl.tokenKey) private var remoteToken = ""
@@ -165,12 +167,32 @@ struct BandOptionsView: View {
 
     private var remoteSection: some View {
         VStack(alignment: .leading, spacing: FBSpace.xs) {
-            SectionHeader(title: String(localized: "iPad Remote (Find Phone)"))
+            SectionHeader(title: String(localized: "iPad Remote"))
             ListCard {
-                ListRow(title: String(localized: "Forward Find Phone to iPad"),
-                        subtitle: String(localized: "Turn on Stay connected too. Check Diagnostics > Log for results."),
+                ListRow(title: String(localized: "Enable iPad Remote"),
+                        subtitle: String(localized: "Check Diagnostics > Log for [AMS] / [18/2] / HTTP results."),
                         systemImage: "tv",
-                        accessory: .toggle($remoteEnabled))
+                        accessory: .toggle(Binding(
+                            get: { remoteEnabled },
+                            set: { on in
+                                remoteEnabled = on
+                                RemoteControl.shared.syncMediaSession { message in link.note(message) }
+                            }
+                        )))
+                ListRow(title: String(localized: "Use Band Music Control"),
+                        subtitle: String(localized: "Play/Pause, Next, Previous from the band's Music screen (AMS + 18/2)."),
+                        systemImage: "music.note",
+                        accessory: .toggle(Binding(
+                            get: { remoteUseMusic },
+                            set: { on in
+                                remoteUseMusic = on
+                                RemoteControl.shared.syncMediaSession { message in link.note(message) }
+                            }
+                        )))
+                ListRow(title: String(localized: "Also use Find Phone"),
+                        subtitle: String(localized: "Off by default so Find Phone rings normally."),
+                        systemImage: "iphone.radiowaves.left.and.right",
+                        accessory: .toggle($remoteUseFindPhone))
                 VStack(alignment: .leading, spacing: FBSpace.xs) {
                     TextField(String(localized: "Laptop IP (e.g. 192.168.1.50)"), text: $remoteHost)
                         .keyboardType(.decimalPad)

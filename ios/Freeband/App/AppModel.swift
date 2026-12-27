@@ -83,6 +83,10 @@ final class AppModel: ObservableObject {
         }
         link.onActivityFile = { [weak self] id, file, data in self?.storeActivityFile(id, file, data) }
         link.onFindPhone = { [weak self] id, ring in self?.findPhone(id, ring) }
+        link.onMediaKey = { [weak self] _, key, volume in
+            guard let self else { return }
+            RemoteControl.shared.handleProtoMediaKey(key, volume: volume) { [weak self] msg in self?.link.note(msg) }
+        }
         link.phoneLocation = { [weak self] in
             // A fix older than six hours says little about where the phone is now.
             guard let self, UserDefaults.standard.bool(forKey: Self.shareLocationKey), let l = self.phoneLocation.last,
@@ -107,6 +111,7 @@ final class AppModel: ObservableObject {
             if checkingApps { return }
             updateHold()
             watchHeldSession()
+            RemoteControl.shared.syncMediaSession { [weak self] msg in self?.link.note(msg) }
             if ProcessInfo.processInfo.arguments.contains("-connection-review") {
                 Task { await self.captureConnectionReview() }
             }
@@ -322,7 +327,7 @@ final class AppModel: ObservableObject {
             endRinging(tellBand: false)
             return
         }
-        if RemoteControl.isEnabled {
+        if RemoteControl.isEnabled && RemoteControl.useFindPhone {
             link.note("remote: trigger from Find Phone")
             link.stopFindPhone()
             RemoteControl.send { [weak self] message in self?.link.note(message) }

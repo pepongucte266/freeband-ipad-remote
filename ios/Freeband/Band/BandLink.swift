@@ -245,6 +245,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var deviceState: MiAuth.DeviceState?
     /// The band's Find Phone (Command{2,17}): true to start ringing, false to stop.
     var onFindPhone: ((UUID, Bool) -> Void)?
+    /// The band's Music Control key (Command{18,2}): (bandID, key, optional target volume 0-100).
+    var onMediaKey: ((UUID, UInt64, UInt64?) -> Void)?
     /// The phone's last known location, when the user lets the band have it; nil otherwise.
     var phoneLocation: (() -> (at: Date, latitude: Double, longitude: Double, altitude: Double?)?)?
     /// Whether a file on the band's past list may be acknowledged, which makes the band delete
@@ -1021,6 +1023,17 @@ final class BandLink: NSObject, ObservableObject {
             guard let ring = MiAuth.findPhoneRequest(command) else { return }
             note("← find phone: \(ring ? "ring" : "stop") \(Self.hexPrefix(lastCommandBody))")
             if let id = target?.id { onFindPhone?(id, ring) }
+
+        case (18, 2):
+            // Band 10 Music Control key (docs/CAPABILITIES.md §music): music(20).mediaKey(2).{key 1, volume 2}.
+            let mediaKey = command.message(20)?.message(2)
+            let key = mediaKey?.varints[1]
+            let vol = mediaKey?.varints[2]
+            note("← 18/2 media key=\(key.map(String.init) ?? "nil") vol=\(vol.map(String.init) ?? "nil") \(Self.hexPrefix(lastCommandBody))")
+            if let id = target?.id, let key { onMediaKey?(id, key, vol) }
+
+        case (18, 0), (18, 1):
+            note("← 18/\(subtype) music \(Self.hexPrefix(lastCommandBody))")
 
         case (16, 3) where phoneLocation?() != nil:
             // The band asks where the phone is; answered only when the user turned that on.

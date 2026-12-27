@@ -19,12 +19,15 @@ struct BandOptionsView: View {
     @AppStorage(AppModel.shareLocationKey) private var shareLocation = false
     @AppStorage(AppModel.sleepToBandKey) private var sleepToBand = false
     @AppStorage(RemoteControl.enabledKey) private var remoteEnabled = false
+    @AppStorage(RemoteControl.useBleKey) private var remoteUseBle = true
     @AppStorage(RemoteControl.useMusicKey) private var remoteUseMusic = true
+    @AppStorage(RemoteControl.useVolumeKey) private var remoteUseVolume = false
     @AppStorage(RemoteControl.useFindPhoneKey) private var remoteUseFindPhone = false
     @AppStorage(RemoteControl.hostKey) private var remoteHost = ""
     @AppStorage(RemoteControl.portKey) private var remotePort = 8080
     @AppStorage(RemoteControl.tokenKey) private var remoteToken = ""
     @AppStorage(RemoteControl.actionKey) private var remoteActionRaw = RemoteControl.Action.playPause.rawValue
+    @StateObject private var bridgeBle = RemoteControl.shared.ble
     @State private var remoteStatus = ""
 
     init(bandID: UUID) {
@@ -179,6 +182,16 @@ struct BandOptionsView: View {
                                 RemoteControl.shared.syncMediaSession { message in link.note(message) }
                             }
                         )))
+                ListRow(title: String(localized: "Use Bluetooth to Laptop"),
+                        subtitle: String(localized: "BLE: \(bridgeBle.status). No Wi-Fi needed."),
+                        systemImage: "dot.radiowaves.left.and.right",
+                        accessory: .toggle(Binding(
+                            get: { remoteUseBle },
+                            set: { on in
+                                remoteUseBle = on
+                                RemoteControl.shared.syncMediaSession { message in link.note(message) }
+                            }
+                        )))
                 ListRow(title: String(localized: "Use Band Music Control"),
                         subtitle: String(localized: "Play/Pause, Next, Previous from the band's Music screen (AMS + 18/2)."),
                         systemImage: "music.note",
@@ -187,6 +200,16 @@ struct BandOptionsView: View {
                             set: { on in
                                 remoteUseMusic = on
                                 RemoteControl.shared.syncMediaSession { message in link.note(message) }
+                            }
+                        )))
+                ListRow(title: String(localized: "Forward Volume buttons"),
+                        subtitle: String(localized: "Experimental. Also changes iPhone media volume."),
+                        systemImage: "speaker.wave.2",
+                        accessory: .toggle(Binding(
+                            get: { remoteUseVolume },
+                            set: { on in
+                                remoteUseVolume = on
+                                RemoteControl.shared.syncVolumeObserver { message in link.note(message) }
                             }
                         )))
                 ListRow(title: String(localized: "Also use Find Phone"),

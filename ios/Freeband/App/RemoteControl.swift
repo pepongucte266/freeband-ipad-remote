@@ -2,20 +2,28 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 
-/// Forwards Band 10 controls over local Wi-Fi (HTTP) to the Windows BLE HID bridge.
-/// Supports:
-///  1. Native Music Control on Band 10 (both iOS AMS via MPRemoteCommandCenter + Xiaomi Protobuf 18/2)
-///  2. Optional legacy Find Phone trigger (OFF by default so Find Phone rings normally!)
+/// Forwards Band 10 controls to the Windows BLE HID bridge.
+/// Transport priority:
+///   1. Direct Bluetooth LE custom GATT (BridgeBleClient) - no Wi-Fi, no IP, no router issues!
+///   2. Optional HTTP REST over local Wi-Fi fallback if BLE isn't ready and Laptop IP is configured.
+/// Triggers:
+///   1. Band 10 native Music Control screen (iOS AMS via MPRemoteCommandCenter + Xiaomi Protobuf 18/2)
+///   2. Optional Volume button forwarding (AVAudioSession.outputVolume KVO, OFF by default)
+///   3. Optional legacy Find Phone trigger (OFF by default so Find Phone rings normally!)
 final class RemoteControl {
     static let shared = RemoteControl()
 
     static let enabledKey = "remoteControl.enabled"
+    static let useBleKey = "remoteControl.useBle"
     static let useMusicKey = "remoteControl.useMusic"
+    static let useVolumeKey = "remoteControl.useVolume"
     static let useFindPhoneKey = "remoteControl.useFindPhone"
     static let hostKey = "remoteControl.host"
     static let portKey = "remoteControl.port"
     static let tokenKey = "remoteControl.token"
     static let actionKey = "remoteControl.action"
+
+    let ble = BridgeBleClient()
 
     enum Action: String, CaseIterable, Identifiable {
         case playPause = "play_pause"
@@ -41,20 +49,25 @@ final class RemoteControl {
         }
     }
 
-    static var isEnabled: Bool {
-        UserDefaults.standard.bool(forKey: enabledKey)
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+
+    /// Defaults to TRUE so iPhone talks straight to Laptop over Bluetooth LE.
+    static var useBle: Bool {
+        if UserDefaults.standard.object(forKey: useBleKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: useBleKey)
     }
 
-    /// Defaults to TRUE once key has never been set.
+    /// Defaults to TRUE so Band 10's native Music Control drives iPad YouTube.
     static var useMusic: Bool {
         if UserDefaults.standard.object(forKey: useMusicKey) == nil { return true }
         return UserDefaults.standard.bool(forKey: useMusicKey)
     }
 
+    /// Defaults to FALSE because observing outputVolume also changes iPhone media volume.
+    static var useVolume: Bool { UserDefaults.standard.bool(forKey: useVolumeKey) }
+
     /// Defaults to FALSE so Find Phone works normally unless explicitly enabled.
-    static var useFindPhone: Bool {
-        UserDefaults.standard.bool(forKey: useFindPhoneKey)
-    }
+    static var useFindPhone: Bool { UserDefaults.standard.bool(forKey: useFindPhoneKey) }
 
     static var host: String {
         (UserDefaults.standard.string(forKey: hostKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -76,6 +89,8 @@ final class RemoteControl {
     private var silentPlayer: AVAudioPlayer?
     private var commandsInstalled = false
     private var isMediaActive = false
+    private var volumeObservation: NSKeyValueObservation?
+    private var lastOutputVolume: Float?
     private var logHandler: (@MainActor (String) -> Void)?
     private var lastProtoVolume: UInt64?
 
@@ -83,10 +98,40 @@ final class RemoteControl {
 
     func syncMediaSession(note: @escaping @MainActor (String) -> Void) {
         logHandler = note
+        ble.setActive(Self.isEnabled && Self.useBle, note: note)
         if Self.isEnabled && Self.useMusic {
             startMediaSession(note: note)
         } else {
             stopMediaSession(note: note)
+        }
+        syncVolumeObserver(note: note)
+    }
+
+    func syncVolumeObserver(note: @escaping @MainActor (String) -> Void) {
+        logHandler = note
+        let want = Self.isEnabled && Self.useMusic && Self.useVolume
+        if want {
+            guard volumeObservation == nil else { return }
+            let session = AVAudioSession.sharedInstance()
+            lastOutputVolume = session.outputVolume
+            volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+                guard let self, let newVol = change.newValue else { return }
+                guard Self.isEnabled && Self.useMusic && Self.useVolume else { return }
+                let prev = self.lastOutputVolume ?? newVol
+                self.lastOutputVolume = newVol
+                let delta = newVol - prev
+                guard abs(delta) > 0.001 else { return }
+                let action: Action = delta > 0 ? .volUp : .volDown
+                let handler = self.logHandler ?? { _ in }
+                Task { @MainActor in handler("remote: [VOL] \(prev) -> \(newVol) => \(action.rawValue)") }
+                Self.send(action, note: handler)
+            }
+            Task { @MainActor in note("remote: volume observer ON") }
+        } else if volumeObservation != nil {
+            volumeObservation?.invalidate()
+            volumeObservation = nil
+            lastOutputVolume = nil
+            Task { @MainActor in note("remote: volume observer OFF") }
         }
     }
 
@@ -99,7 +144,6 @@ final class RemoteControl {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            // Non-mixable .playback lets iOS hand AMS / Lock Screen media controls to Freeband.
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
 
@@ -214,13 +258,7 @@ final class RemoteControl {
             guard let targetVol = volume else { return }
             let action: Action
             if let prev = lastProtoVolume {
-                if targetVol > prev {
-                    action = .volUp
-                } else if targetVol < prev {
-                    action = .volDown
-                } else {
-                    action = targetVol >= 50 ? .volUp : .volDown
-                }
+                action = targetVol > prev ? .volUp : (targetVol < prev ? .volDown : (targetVol >= 50 ? .volUp : .volDown))
             } else {
                 action = targetVol >= 50 ? .volUp : .volDown
             }
@@ -232,7 +270,6 @@ final class RemoteControl {
         }
     }
 
-    /// Generates a tiny uncompressed PCM WAV of pure silence in memory.
     private static func makeSilentWav(seconds: Int, sampleRate: Int) -> Data {
         let numSamples = seconds * sampleRate
         let dataSize = numSamples * 2
@@ -249,28 +286,40 @@ final class RemoteControl {
         appendLE(UInt32(fileSize))
         appendASCII("WAVE")
         appendASCII("fmt ")
-        appendLE(UInt32(16))           // PCM chunk size
-        appendLE(UInt16(1))            // PCM format
-        appendLE(UInt16(1))            // Mono
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(UInt16(1))
         appendLE(UInt32(sampleRate))
-        appendLE(UInt32(sampleRate * 2)) // Byte rate
-        appendLE(UInt16(2))            // Block align
-        appendLE(UInt16(16))           // Bits per sample
+        appendLE(UInt32(sampleRate * 2))
+        appendLE(UInt16(2))
+        appendLE(UInt16(16))
         appendASCII("data")
         appendLE(UInt32(dataSize))
         data.append(contentsOf: [UInt8](repeating: 0, count: dataSize))
         return data
     }
 
-    /// Sends a single command with 5s timeout and 1 retry on transient errors.
+    /// Sends over direct BLE first; falls back to Wi-Fi HTTP only if BLE isn't connected and IP is set.
     static func send(_ action: Action? = nil, note: @escaping @MainActor (String) -> Void) {
         let chosen = action ?? selectedAction
+        let authToken = token
+
+        if useBle {
+            let sentOverBle = shared.ble.send(action: chosen.rawValue, token: authToken, note: note)
+            if sentOverBle { return }
+            if host.isEmpty { return } // queued for BLE auto-reconnect
+        }
+
+        sendHttp(chosen, note: note)
+    }
+
+    private static func sendHttp(_ chosen: Action, note: @escaping @MainActor (String) -> Void) {
         let targetHost = host
         let targetPort = port
         let authToken = token
 
         guard !targetHost.isEmpty else {
-            Task { @MainActor in note("remote: missing laptop IP") }
+            Task { @MainActor in note("remote: BLE not ready & no laptop IP") }
             return
         }
         guard let url = URL(string: "http://\(targetHost):\(targetPort)/api/command") else {
@@ -291,10 +340,10 @@ final class RemoteControl {
                 do {
                     let (_, response) = try await URLSession.shared.data(for: request)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                    await note("remote: \(chosen.rawValue) -> HTTP \(code) (try \(attempt))")
+                    await note("remote: [HTTP] \(chosen.rawValue) -> \(code) (try \(attempt))")
                     return
                 } catch {
-                    await note("remote: \(chosen.rawValue) failed (try \(attempt)): \(error.localizedDescription)")
+                    await note("remote: [HTTP] \(chosen.rawValue) failed (try \(attempt)): \(error.localizedDescription)")
                     if attempt == 1 {
                         try? await Task.sleep(for: .milliseconds(250))
                     }
